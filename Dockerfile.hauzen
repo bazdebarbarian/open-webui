@@ -1,0 +1,40 @@
+# Hauzen overlay image: the pinned upstream image plus the fork's backend files
+# baked in, so the patches live in the image instead of in bind mounts.
+#
+# Why: with bind mounts the image said one version while the running code was an
+# edited file from a directory on the host; a mount silently wins over the image
+# and nothing recorded which edits existed. With the overlay there is one
+# artifact (this image) and the branch it was built from.
+#
+# Build (on the SM):
+#   cd /mnt/lts/openwebui/fork/hauzen-openwebui
+#   docker build -f Dockerfile.hauzen \
+#     --build-arg BASE=ghcr.io/open-webui/open-webui:pinned-20260929 \
+#     --build-arg FORK_REV=$(git rev-parse --short HEAD) \
+#     -t hauzen-open-webui:hauzen .
+#
+# The RUN check fails the build if a patched file is missing or does not parse,
+# so a bad merge cannot produce an image.
+ARG BASE=ghcr.io/open-webui/open-webui:pinned-20260929
+FROM ${BASE}
+
+COPY backend/open_webui/utils/middleware.py         /app/backend/open_webui/utils/middleware.py
+COPY backend/open_webui/utils/models.py             /app/backend/open_webui/utils/models.py
+COPY backend/open_webui/env.py                      /app/backend/open_webui/env.py
+COPY backend/open_webui/retrieval/loaders/main.py   /app/backend/open_webui/retrieval/loaders/main.py
+COPY backend/open_webui/routers/retrieval.py        /app/backend/open_webui/routers/retrieval.py
+
+# fail the build if any patched file does not parse
+RUN python3 -m py_compile \
+      /app/backend/open_webui/utils/middleware.py \
+      /app/backend/open_webui/utils/models.py \
+      /app/backend/open_webui/env.py \
+      /app/backend/open_webui/retrieval/loaders/main.py \
+      /app/backend/open_webui/routers/retrieval.py
+
+# label the fork commit so `docker inspect` names the source revision
+ARG FORK_REV=unknown
+LABEL org.opencontainers.image.revision="${FORK_REV}" \
+      org.opencontainers.image.source="hauzen-fork" \
+      hauzen.fork.branch="hauzen" \
+      hauzen.fork.base="${BASE}"
