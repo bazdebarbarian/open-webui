@@ -100,6 +100,318 @@ known_archive_content_types = {
 }
 
 
+class MsgOleLoader:
+    """C2 (bas 2026-11-03): lenient .msg body reader via OLE property streams.
+
+    unstructured's UnstructuredEmailLoader returns empty for many real client
+    .msg files (complex/forwarded OLE). This reads the body straight from the
+    OLE substg streams by PROPERTY-ID prefix (allows the type suffix some
+    files use, e.g. __substg1.0_1000001F vs __substg1.0_1000) and decodes by
+    property type (001F=Unicode, 001E=ASCII). Proven against corpus .msg that
+    unstructured failed on. 100% local, no network (Invariant 9).
+    """
+
+    def __init__(self, file_path: str):
+        self.file_path = file_path
+
+    def load(self):
+        from langchain_core.documents import Document
+
+        text = self._extract()
+        if not text:
+            return []
+        return [Document(page_content=text, metadata={"source": self.file_path})]
+
+    async def aload(self):
+        return self.load()
+
+    def _extract(self) -> str:
+        try:
+            import olefile
+        except ImportError:
+            return ""
+        try:
+            ole = olefile.OleFileIO(self.file_path)
+        except Exception:
+            return ""
+        with ole:
+            # property-id -> (label, priority)
+            props = {
+                "1000": ("Body", 0),
+                "0037": ("Subject", 1),
+                "0C1A": ("Headers", 2),
+            }
+            found = []
+            for stream in ole.listdir(streams=True, storages=False):
+                if len(stream) != 1:
+                    continue
+                name = stream[0]
+                if not name.startswith("__substg1.0_"):
+                    continue
+                rest = name[len("__substg1.0_"):]
+                # rest is <4-hex property id> optionally + <4-hex type>
+                pid = rest[:4]
+                if pid not in props:
+                    continue
+                ptype = rest[4:8] if len(rest) >= 8 else ""
+                try:
+                    raw = ole.openstream(name).read()
+                except Exception:
+                    continue
+                if ptype == "001E":
+                    s = raw.decode("latin-1", "ignore")
+                elif ptype == "001F":
+                    # unicode: some writers prepend a 4-byte length; decode whole then trim
+                    s = raw.decode("utf-16-le", "ignore")
+                else:
+                    s = raw.decode("utf-16-le", "ignore")
+                s = s.strip()
+                if s:
+                    label, prio = props[pid]
+                    found.append((prio, label, s))
+            if not found:
+                return ""
+            found.sort(key=lambda x: x[0])
+            seen, out = set(), []
+            for _, _, s in found:
+                key = s[:200]
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(s)
+            return "\n\n".join(out).strip()
+
+
+
+class MailLoader:
+    """C3 (bas 2026-11-03): .eml/.msg loader that extracts the BODY and the
+    ATTACHMENT contents (text attachments inline; image attachments OCR'd via
+    the local OCR backend). Replaces the bare <file/> reference problem: content
+    reaches the model's context. 100% local (Invariant 9). Each attachment
+    capped at ~30 pages (60k chars)."""
+
+    ATTACH_CAP = 60000
+    _TEXT_EXT = {".txt", ".md", ".csv", ".log", ".json", ".xml", ".html", ".htm", ".rtf"}
+    _IMG_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".gif"}
+    _DOC_EXT = {".docx", ".dotx", ".xlsx", ".xls", ".doc"}
+
+    def __init__(self, file_path: str):
+        self.file_path = file_path
+
+    def load(self):
+        from langchain_core.documents import Document
+        ext = os.path.splitext(self.file_path)[1].lower()
+        try:
+            if ext == ".eml":
+                text = self._eml()
+            elif ext == ".msg":
+                text = self._msg()
+            else:
+                text = ""
+        except Exception:
+            text = ""
+        if not text:
+            return []
+        return [Document(page_content=text, metadata={"source": self.file_path})]
+
+    async def aload(self):
+        return self.load()
+
+    def _cap(self, s):
+        if len(s) > self.ATTACH_CAP:
+            return s[:self.ATTACH_CAP] + f"\n\n[... truncated at {self.ATTACH_CAP} of {len(s)} chars ...]"
+        return s
+
+    def _attach_text(self, name, data):
+        if not data:
+            return ""
+        ext = os.path.splitext(name or "")[1].lower()
+        tmp = None
+        try:
+            if ext in self._IMG_EXT:
+                return self._ocr_image(name, data)
+            if ext in self._TEXT_EXT:
+                return self._cap(data.decode("utf-8", "ignore").strip())
+            if ext in self._DOC_EXT or ext in (".eml", ".msg"):
+                import tempfile
+                fd, tmp = tempfile.mkstemp(suffix=ext)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                return self._cap(self._parse_path(tmp, ext).strip())
+            return f"[attachment {name}: {len(data)} bytes, type {ext or 'unknown'} not text-extracted]"
+        except Exception as e:
+            return f"[attachment {name}: extraction failed ({str(e)[:80]})]"
+        finally:
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+    def _parse_path(self, path, ext):
+        # Reuse the loader-selection logic for doc attachments (docx/xls/etc).
+        try:
+            if ext in self._DOC_EXT:
+                if ext in (".docx", ".dotx"):
+                    from docx import Document as Docx
+                    d = Docx(path)
+                    parts = [p.text for p in d.paragraphs if p.text]
+                    for tbl in d.tables:
+                        for row in tbl.rows:
+                            parts.append("\t".join(c.text for c in row.cells))
+                    return "\n".join(parts)
+                if ext in (".xlsx", ".xls"):
+                    return self._xls_text(path, ext)
+                if ext == ".doc":
+                    import subprocess
+                    r = subprocess.run(["catdoc", path], capture_output=True, text=True)
+                    return r.stdout or ""
+            # nested eml/msg
+            if ext == ".eml":
+                return self._eml_file(path)
+            if ext == ".msg":
+                return self._msg_file(path)
+        except Exception:
+            return ""
+        return ""
+
+    def _xls_text(self, path, ext):
+        try:
+            if ext == ".xlsx":
+                import openpyxl
+                wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+                out = []
+                for ws in wb.worksheets:
+                    for row in ws.iter_rows(values_only=True):
+                        cells = [str(c) for c in row if c is not None]
+                        if cells:
+                            out.append("\t".join(cells))
+                return "\n".join(out)
+            import xlrd
+            wb = xlrd.open_workbook(path)
+            out = []
+            for sh in wb.sheets():
+                for r in range(sh.nrows):
+                    cells = [str(sh.cell_value(r, c)) for c in range(sh.ncols)]
+                    if any(c.strip() for c in cells):
+                        out.append("\t".join(cells))
+            return "\n".join(out)
+        except Exception:
+            return ""
+
+    def _ocr_image(self, name, data):
+        # Route image attachment to the local OCR backend (ocr-backend:8002).
+        import base64, json as _json, urllib.request
+        try:
+            b64 = base64.b64encode(data).decode()
+            import mimetypes
+            mt = mimetypes.guess_type(name)[0] or "image/png"
+            payload = _json.dumps({
+                "model": "ocr",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "Transcribe all text in this image."},
+                    {"type": "image_url", "image_url": {"url": f"data:{mt};base64,{b64}"}},
+                ]}],
+                "max_tokens": 4000,
+            }).encode()
+            url = os.environ.get("OCR_VLLM_CHAT_URL", "http://ocr-backend:8002/v1/chat/completions")
+            req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                r = _json.loads(resp.read())
+            txt = r["choices"][0]["message"]["content"]
+            return self._cap(txt.strip()) if txt else f"[image attachment {name}: OCR returned no text]"
+        except Exception as e:
+            return f"[image attachment {name}: OCR failed ({str(e)[:80]})]"
+
+    def _eml(self):
+        return self._eml_file(self.file_path)
+
+    def _eml_file(self, path):
+        import email
+        from email import policy
+        with open(path, "rb") as f:
+            msg = email.message_from_binary_file(f, policy=policy.default)
+        out = []
+        for h in ("From", "To", "Cc", "Subject", "Date"):
+            v = msg.get(h)
+            if v:
+                out.append(f"{h}: {v}")
+        body = ""
+        if msg.is_multipart():
+            for part in msg.walk():
+                ct = part.get_content_type()
+                if ct == "text/plain":
+                    body = part.get_content()
+                    break
+                if ct == "text/html" and not body:
+                    import re as _re
+                    body = _re.sub(r"<[^>]+>", " ", part.get_content())
+        else:
+            body = msg.get_content()
+        if body:
+            out.append("")
+            out.append(body)
+        # attachments
+        if msg.is_multipart():
+            for part in msg.walk():
+                cd = part.get("Content-Disposition", "") or ""
+                fn = part.get_filename()
+                is_att = "attachment" in cd.lower() or (fn and not part.get_content_type().startswith("text/"))
+                if not is_att:
+                    continue
+                fn = fn or "attachment"
+                try:
+                    payload = part.get_payload(decode=True)
+                except Exception:
+                    payload = None
+                if not payload:
+                    continue
+                atxt = self._attach_text(fn, payload)
+                if atxt:
+                    out.append("")
+                    out.append(f"[Attachment: {fn}]")
+                    out.append(atxt)
+        return "\n".join(out).strip()
+
+    def _msg(self):
+        return self._msg_file(self.file_path)
+
+    def _msg_file(self, path):
+        # body via MsgOleLoader logic + attachments via OLE attach streams
+        body = MsgOleLoader(path)._extract() if MsgOleLoader else ""
+        out = [body] if body else []
+        # attachments from OLE __attach_version1.0_#NNNNNNNN streams
+        try:
+            import olefile
+            ole = olefile.OleFileIO(path)
+            with ole:
+                attach_dirs = sorted({s[0] for s in ole.listdir(streams=True, storages=False)
+                                      if len(s) > 1 and s[0].startswith("__attach_version1.0_")})
+                for ad in attach_dirs:
+                    # filename in __substg1.0_3001001F, data in __substg1.0_37010102
+                    fname, data = "", None
+                    try:
+                        fnraw = ole.openstream([ad, "__substg1.0_3001001F"]).read()
+                        fname = fnraw.decode("utf-16-le", "ignore").strip("\x00").strip()
+                    except Exception:
+                        pass
+                    for datastream in ("__substg1.0_37010102", "__substg1.0_3701001F"):
+                        try:
+                            data = ole.openstream([ad, datastream]).read()
+                            if data:
+                                break
+                        except Exception:
+                            continue
+                    if data:
+                        atxt = self._attach_text(fname or "attachment", data)
+                        if atxt:
+                            out.append("")
+                            out.append(f"[Attachment: {fname or 'attachment'}]")
+                            out.append(atxt)
+        except Exception:
+            pass
+        return "\n\n".join(x for x in out if x).strip()
+
 class ExcelLoader:
     """Fallback Excel loader using pandas when unstructured is not installed."""
 
@@ -215,17 +527,28 @@ class TikaLoader:
         if self.extract_images == True:
             headers['X-Tika-PDFextractInlineImages'] = 'true'
 
-        endpoint_path = 'tika/json/text' if self.server_version == '4' else 'tika/text'
-        content_key = 'tk:content' if self.server_version == '4' else 'X-TIKA:content'
+        # Hauzen patch 2026-11-11: Tika 3.2.3 does NOT return X-TIKA:content from
+        # /tika/text (it returns X-TIKA:Parsed-By etc.), so text came back empty for
+        # every Office document. /tika with Accept: text/plain yields clean text.
+        endpoint_path = 'tika'
+        content_key = None
         endpoint = f'{self.url.rstrip("/")}/{endpoint_path}'
 
+        # Tika 3.x needs an explicit Content-Type; fall back to octet-stream so the
+        # header is always present (a missing one yields empty extraction).
+        if not any(k.lower() == 'content-type' for k in headers):
+            headers['Content-Type'] = 'application/octet-stream'
+        headers['Accept'] = 'text/plain'
         r = requests.put(endpoint, data=data, headers=headers, verify=REQUESTS_VERIFY)
 
         if r.ok:
-            raw_metadata = r.json()
-            text = raw_metadata.get(content_key, '<No text content found>').strip()
+            if content_key is None:
+                text = (r.text or '').strip()
+            else:
+                raw_metadata = r.json()
+                text = raw_metadata.get(content_key, '<No text content found>').strip()
 
-            if 'Content-Type' in raw_metadata:
+            if content_key is not None and 'Content-Type' in raw_metadata:
                 headers['Content-Type'] = raw_metadata['Content-Type']
 
             log.debug('Tika extracted text: %s', text)
@@ -233,6 +556,70 @@ class TikaLoader:
             return [Document(page_content=text, metadata=headers)]
         else:
             raise Exception(f'Error calling Tika: {r.reason}')
+
+
+class TikaWithOCRFallback:
+    """Hauzen patch (2026-10-14): Tika first; fall back to PaddleOCR-VL for
+    PDFs/images whose extracted text is empty (scans, incl. rotated). Keeps
+    text-PDF ingestion fast while making scanned uploads carry real text.
+    """
+
+    def __init__(self, url, file_path, mime_type=None, server_version='3',
+                 extract_images=None, fallback_url=None, fallback_token=None):
+        self._tika = TikaLoader(url=url, file_path=file_path, mime_type=mime_type,
+                                server_version=server_version,
+                                extract_images=extract_images)
+        self._fallback_url = fallback_url
+        self._fallback_token = fallback_token or 'hauzen'
+        self._file_path = file_path
+        self._mime_type = mime_type
+
+    @staticmethod
+    def _looks_garbled(text, file_path):
+        """Hauzen patch (2026-11-09): detect a BROKEN TEXT LAYER that still yields
+        many characters (CID fonts without a ToUnicode map -> mojibake). The old
+        gate (len >= 40) passed such garbage as success and never reached OCR.
+        Conservative signals only:
+        - CJK-named file whose extracted text has <5% CJK chars, or
+        - replacement-char ratio >10%.
+        """
+        try:
+            if not text:
+                return False
+            n = len(text)
+            cjk = sum(1 for c in text if '一' <= c <= '鿿')
+            repl = text.count('�')
+            name_cjk = any('一' <= c <= '鿿' for c in (file_path or '').rsplit('/', 1)[-1])
+            if name_cjk and (cjk / n) < 0.05:
+                return True
+            if (repl / n) > 0.10:
+                return True
+            return False
+        except Exception:
+            return False
+
+    def _is_scannable(self):
+        ext = (self._file_path.rsplit('.', 1)[-1] or '').lower()
+        return ext in ('pdf', 'png', 'jpg', 'jpeg', 'bmp', 'tiff', 'webp')
+
+    def load(self):
+        try:
+            docs = self._tika.load()
+            text = ''.join(getattr(d, 'page_content', '') or '' for d in docs)
+            # Gate applies ONLY to scannable types (PDF/images): a CJK-named
+            # .docx with English content is legitimate and must NOT be sent to
+            # the OCR fallback (mass false "empty content" failures, 2026-11-10).
+            if len(text.strip()) >= 40:
+                if (not self._is_scannable()) or (not self._looks_garbled(text, self._file_path)) \
+                        or (not self._fallback_url):
+                    return docs
+        except Exception:
+            if not self._is_scannable() or not self._fallback_url:
+                raise
+        from open_webui.retrieval.loaders.paddleocr_vl import PaddleOCRVLLoader
+        return PaddleOCRVLLoader(api_url=self._fallback_url,
+                                 token=self._fallback_token,
+                                 file_path=self._file_path).load()
 
 
 class DoclingLoader:
@@ -530,11 +917,13 @@ class Loader:
             if self._is_text_file(file_ext, file_content_type):
                 loader = TextLoader(file_path, encoding=self._detect_text_encoding(file_path))
             else:
-                loader = TikaLoader(
+                loader = TikaWithOCRFallback(
                     url=self.kwargs.get('TIKA_SERVER_URL'),
                     file_path=file_path,
                     server_version=self.kwargs.get('TIKA_SERVER_VERSION'),
                     extract_images=self.kwargs.get('PDF_EXTRACT_IMAGES'),
+                    fallback_url=self.kwargs.get('PADDLEOCR_VL_BASE_URL'),
+                    fallback_token=self.kwargs.get('PADDLEOCR_VL_TOKEN'),
                 )
         elif (
             self.engine == 'datalab_marker'
@@ -761,19 +1150,13 @@ class Loader:
                         'Install unstructured for better results: pip install unstructured'
                     )
                     loader = PptxLoader(file_path)
+            elif file_ext == 'eml':
+                # C3 (bas 2026-11-03): .eml -> MailLoader (body + attachments).
+                loader = MailLoader(file_path)
             elif file_ext == 'msg':
-                try:
-                    from langchain_community.document_loaders import (
-                        UnstructuredEmailLoader,
-                    )
-
-                    # unstructured parses .msg via python-oxmsg; avoids extract_msg's beautifulsoup4<4.14 conflict
-                    loader = UnstructuredEmailLoader(file_path, process_attachments=False)
-                except ImportError:
-                    raise ValueError(
-                        "Processing .msg files requires the 'unstructured' package. "
-                        'Install it with: pip install unstructured'
-                    )
+                # C3 (bas 2026-11-03): MailLoader extracts body + attachment contents
+                # (text inline, images OCR'd). Replaces bare <file/> reference.
+                loader = MailLoader(file_path)
             elif file_ext == 'odt':
                 try:
                     from langchain_community.document_loaders import UnstructuredODTLoader
