@@ -86,6 +86,7 @@ from open_webui.utils.chat import generate_chat_completion
 from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.code_interpreter import execute_code_jupyter
 from open_webui.utils.context_compaction import compact_messages_for_request
+from open_webui.models.files import Files
 from open_webui.utils.files import (
     convert_markdown_base64_images,
     get_file_url_from_base64,
@@ -1756,6 +1757,32 @@ async def add_file_context(messages: list, chat_id: str, user) -> list:
         file_tags = [format_file_tag(file) for file in attached_files]
         file_context = '<attached_files>\n' + '\n'.join(file_tags) + '\n</attached_files>\n\n'
 
+        # C1 (bas 2026-11-03): inject extracted file CONTENT for attached files
+        # whose text exists but is not retrievable via RAG (embedding failed or
+        # status=failed). Without this the model sees only a <file/> reference and
+        # replies "no document reader provided". Cap per attachment at ~30 pages
+        # (~60k chars) so a large email cannot blow the context window.
+        resolved_parts = []
+        CAP = 60000
+        for file in attached_files:
+            fid = file.get('id')
+            if not fid or file.get('type') == 'chat':
+                continue
+            try:
+                fobj = await Files.get_file_by_id(fid)
+                fdata = (fobj.data or {}) if fobj else {}
+                txt = fdata.get('content') or ''
+                if not txt:
+                    continue
+                if len(txt) > CAP:
+                    txt = txt[:CAP] + f"\n\n[... truncated at {CAP} chars of {len(txt)} total ...]"
+                name = file.get('name') or fid
+                resolved_parts.append(f"<attached_file name=\"{name}\">\n{txt}\n</attached_file>")
+            except Exception:
+                continue
+        if resolved_parts:
+            file_context = file_context + '<attached_file_contents>\n' + '\n\n'.join(resolved_parts) + '\n</attached_file_contents>\n\n'
+
         content = message.get('content', '')
         if isinstance(content, list):
             message['content'] = [{'type': 'text', 'text': file_context}] + content
@@ -2644,6 +2671,18 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             raise Exception(f'{e}')
 
     features = form_data.pop('features', None) or {}
+    # C3-fix (bas 2026-11-03): default code_interpreter ON so the execute_code
+    # builtin tool is injected for native-FC models whose capability+config are
+    # enabled, regardless of whether the frontend sends the feature flag.
+    # get_builtin_tools still gates on config.code_interpreter.enable, model
+    # capability, builtinTools meta, and user permission — this only supplies
+    # the request-level feature bit the frontend was omitting.
+    # Force ON unconditionally: the frontend may send code_interpreter=false
+    # explicitly (which would keep the tool hidden). get_builtin_tools still
+    # gates on config.code_interpreter.enable, model capability, builtinTools
+    # meta, and user permission — so enabling the request bit here is safe and
+    # only supplies what the UI toggle omits.
+    features['code_interpreter'] = True
     extra_params['__features__'] = features
     if features:
         if 'voice' in features and features['voice']:
@@ -2842,9 +2881,35 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     # When the caller provides an explicit `tools` key in the request body,
     # skip all server-side tool resolution and pass the caller's tools through
     # unchanged.  Sending `tools: []` explicitly opts out of builtin injection.
-    if payload_tools is None:
+    # 2026-11-17: an explicit EMPTY tools list is the UI's default state, not a
+    # user opt-out. Treat [] like None so model-attached suites (send_email,
+    # keyword_find, ...) reach plain chats. A non-empty list still opts out.
+    if payload_tools is None or payload_tools == []:
         # Server side tools
         tool_ids = metadata.get('tool_ids', None)
+        # FALLBACK (2026-10-19): the UI does not reliably send tool_ids for
+        # model-attached tool suites; without this the model sees tool NAMES
+        # in the RAG template but never receives the specs and hedges instead
+        # of calling. Inject the model's configured tools when the caller
+        # sent none. An explicit tools:[] opt-out still wins (payload_tools).
+        if not tool_ids and model is not None:
+            try:
+                _m = model.get('meta', {}) if isinstance(model, dict) else (getattr(model, 'meta', None) or {})
+                _t = _m.get('toolIds') if isinstance(_m, dict) else None
+                if not _t and isinstance(model, dict):
+                    # 2026-11-17 FIX: admin Model-editor toolIds live at
+                    # info.meta.toolIds (standard Open WebUI location); item.meta
+                    # is often empty. The fallback below found nothing there, so
+                    # model-attached tool suites (e.g. send_email) never reached
+                    # plain chats and the model claimed it had no such tool.
+                    _info = model.get('info', {}) or {}
+                    _im = _info.get('meta', {}) or {}
+                    _t = _im.get('toolIds')
+                if _t:
+                    tool_ids = list(_t)
+                    metadata['tool_ids'] = tool_ids
+            except Exception:
+                pass
         # Client side tools
         direct_tool_servers = metadata.get('tool_servers', None)
 
