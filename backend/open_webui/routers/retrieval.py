@@ -144,6 +144,128 @@ TIKTOKEN_DISALLOWED_SPECIAL = ()
 ##########################################
 
 
+
+# ==== Hauzen patch 2026-11-11: corpus tagging at ingest time ====
+# Derived from /home/bas/legal-ai-build/rag/phaseA_tag_corpus.py — keep in sync.
+# ---- document type rules: (regex, tag). Order matters, first match wins. ----
+DOC_TYPES = [
+    (r"\bshare\s+purchase\s+agreement\b|\bSPA\b", "share purchase agreement"),
+    (r"\bsubscription\s+agreement\b", "subscription agreement"),
+    (r"\bshareholders?[\s_'-]*agreement\b|\bSHA\b", "shareholders agreement"),
+    (r"\bterm\s*sheet\b", "term sheet"),
+    (r"\bengagement\s+letter\b", "engagement letter"),
+    (r"\blegal\s+opinion\b", "legal opinion"),
+    (r"\b(board|shareholders?)\s+resolution", "resolution"),
+    (r"\bdue\s+diligence\b|\bDD\s+(report|memo)", "due diligence"),
+    (r"\bnon[\s-]*disclosure\b|\bNDA\b|\bconfidentiality\s+agreement\b", "NDA"),
+    (r"\bemployment\s+(contract|agreement)\b", "employment agreement"),
+    (r"\baffidavit\b|\baffirmation\b|\bwitness\s+statement\b", "affidavit"),
+    (r"\bwrit\b|\bstatement\s+of\s+claim\b|\bdefen[cs]e\b|\bparticulars\s+of\s+claim\b", "litigation pleading"),
+    (r"\b(loan|facility)\s+agreement\b", "loan agreement"),
+    (r"\barticles?\s+of\s+association\b|\bconstitution\b", "constitutional documents"),
+    (r"\bmemorandum\s+of\s+understanding\b|\bMoU\b|\bletter\s+of\s+intent\b", "MoU/LOI"),
+    (r"\btrust\s+deed\b|\bdeclaration\s+of\s+trust\b", "trust deed"),
+    (r"\bpurchase\s+order\b|\bsupply\s+agreement\b", "commercial agreement"),
+    (r"\bprospectus\b|\bcircular\b|\bannouncement\b", "listing document"),
+    (r"\bengagement|fee\s+proposal|terms\s+of\s+business\b", "engagement/fee"),
+    (r"\bchecklist\b", "checklist"),
+    (r"\bordinance\b|\bstatut|\bregulations?\b|\brules?\b|\bcode\b|\bSFO\b|\bSFC\s+(guideline|code)", "statute/regulation"),
+    (r"\bconsultation\s+(paper|report|conclusions?)\b", "consultation paper"),
+    (r"\bthought\s+piece|\bnewsletter\b|\bbulletin\b|\bclient\s+alert\b", "commentary"),
+    (r"\bfinancial\s+statements?\b|\baudited\b|\bannual\s+report\b", "financial statements"),
+    (r"\bguarantee\b|\bindemnity\b", "guarantee/indemnity"),
+    (r"\bdeed\s+of\s+(debenture|charge|assignment|adherence)\b", "deed"),
+    (r"\bpower\s+of\s+attorney\b", "power of attorney"),
+    (r"\bresolution\b", "resolution"),
+    (r"\bmemorandum\b|\bmemo\b", "memorandum"),
+    (r"\bopinion\b", "opinion"),
+    (r"\bagreement\b", "agreement (unspecified)"),
+]
+
+# ---- jurisdiction rules ----
+JURIS = [
+    (r"\bHK\b|\bHong\s+Kong\b|香港|港交所", "Hong Kong"),
+    (r"\bPRC\b|\bChina\b|中国|中國|北京|上海|深圳|广州", "PRC"),
+    (r"\bCayman\b|开曼|開曼", "Cayman Islands"),
+    (r"\bBVI\b|British\s+Virgin", "BVI"),
+    (r"\bSingapore\b|新加坡", "Singapore"),
+    (r"\bHKEX\b|\bSFC\b|\bListing\s+Rules\b", "Hong Kong"),
+    (r"\bSEHK\b", "Hong Kong"),
+    (r"\bDelaware\b", "Delaware"),
+    (r"\bEngland\b|\bEnglish\s+law\b", "England & Wales"),
+]
+
+# ---- practice area from the path segment after 'Precedents and Know-How' ----
+CJK = re.compile(r"[\u4e00-\u9fff]")
+
+
+def norm(s):
+    return re.sub(r"\s+", " ", (s or "")).strip()
+
+
+def derive(path):
+    """Return dict of tags for a source path."""
+    p = path or ""
+    name = p.rsplit("\\", 1)[-1]
+    name = re.sub(r"\.(doc|docx|pdf|ppt|pptx|xls|xlsx|rtf|txt|msg|eml)$", "", name, flags=re.I)
+    hay = f"{name} {p}".lower()
+
+    doc_type, conf = None, "none"
+    for rx, tag in DOC_TYPES:
+        if re.search(rx, name, re.I):
+            doc_type, conf = tag, "high"
+            break
+    if not doc_type:
+        for rx, tag in DOC_TYPES:
+            if re.search(rx, hay, re.I):
+                doc_type, conf = tag, "low"
+                break
+
+    juris = sorted({tag for rx, tag in JURIS if re.search(rx, hay, re.I)})
+    # CJK anywhere in the PATH (not just name) implies PRC/Chinese-language material
+    if CJK.search(p) and "PRC" not in juris:
+        juris.append("PRC")
+
+    practice = None
+    m = re.search(r"Precedents and Know-How\\([^\\]+)", p)
+    if m:
+        practice = norm(m.group(1))
+
+    # corpus_kind: precedent libraries are the tagged, reusable material; matter
+    # files are case work and rarely carry a type in the filename.
+    corpus_kind = "matter"
+    if re.search(r"Precedents and Know-How|Precedents\\|Templates?\\|Know-?How", p, re.I):
+        corpus_kind = "precedent"
+    elif re.search(r"\bAdmin\b|\bCorr\b|\bClient Docs\b|Bundle|KYC|Exhibits?", p, re.I):
+        corpus_kind = "matter"
+
+    year = None
+    m = re.search(r"(19|20)\d{2}", name)
+    if m:
+        y = int(m.group(0))
+        if 1980 <= y <= 2030:
+            year = y
+
+    return {
+        "document_type": doc_type,
+        "type_confidence": conf,
+        "jurisdiction": juris or [],
+        "practice_area": practice,
+        "doc_year": year,
+        "corpus_kind": corpus_kind,
+    }
+
+
+
+def _hauzen_tags(metadata):
+    """Return tag dict for a chunk, derived from its source path."""
+    try:
+        return derive((metadata or {}).get("source") or "")
+    except Exception:
+        return {}
+# ==== end Hauzen tagging patch ====
+
+
 def get_ef(
     engine: str,
     embedding_model: str,
@@ -1756,6 +1878,7 @@ def save_docs_to_vector_db(
         {
             **doc.metadata,
             **(metadata if metadata else {}),
+            "tags": _hauzen_tags({**doc.metadata, **(metadata if metadata else {})}),
             'embedding_config': {
                 'engine': config.RAG_EMBEDDING_ENGINE,
                 'model': config.RAG_EMBEDDING_MODEL,
@@ -1844,6 +1967,77 @@ def save_docs_to_vector_db(
         raise e
 
 
+
+# ---------------------------------------------------------------------------
+# NON-BLOCKING FIX (bas 2026-10-31): dedicated bounded executor for the blocking
+# embed-wait inside save_docs_to_vector_db, decoupled from the SHARED AnyIO pool.
+# Ingest bursts queue HERE (bounded) instead of exhausting the request-serving pool,
+# so the portal stays responsive during heavy ingest (recurring-hang root cause).
+# ---------------------------------------------------------------------------
+from concurrent.futures import ThreadPoolExecutor as _EmbedThreadPoolExecutor
+
+_EMBED_WAIT_MAX_WORKERS = int(
+    os.environ.get("HAUZEN_EMBED_WAIT_WORKERS", "8")
+)
+_EMBED_EXECUTOR = _EmbedThreadPoolExecutor(
+    max_workers=_EMBED_WAIT_MAX_WORKERS,
+    thread_name_prefix="embed_wait",
+)
+
+# ---------------------------------------------------------------------------
+# EMBED WRITE SLOT (bas 2026-12-01, day-shift burst fix): one writer at a time.
+# A 40-file drag-drop arrives as 40 concurrent process_file calls; each enters a
+# 300 s embed wait concurrently, the bge-m3 queue pins, and the portal route
+# hangs until the queue is cleared by restart. Serialising the WRITE keeps the
+# worst case at 1 x 300 s rather than 40 x 300 s. Lock is per-process until the
+# portal runs >1 uvicorn worker (then switch to a file lock in /tmp).
+# ---------------------------------------------------------------------------
+import threading as _embed_threading
+
+_EMBED_WRITE_LOCK = _embed_threading.Lock()
+_EMBED_WRITE_LOCK_WAIT = float(os.environ.get("HAUZEN_EMBED_LOCK_WAIT", "900"))
+
+
+def _embed_write_slot(fn):
+    """Run fn() holding the single embed-write slot; poll so cancellation works."""
+    deadline = datetime.now().timestamp() + _EMBED_WRITE_LOCK_WAIT
+    acquired = False
+    while datetime.now().timestamp() < deadline:
+        if _EMBED_WRITE_LOCK.acquire(timeout=0.25):
+            acquired = True
+            break
+    if not acquired:
+        raise TimeoutError(
+            "embed write slot busy for %ss (parallel embed write in progress)"
+            % int(_EMBED_WRITE_LOCK_WAIT)
+        )
+    try:
+        return fn()
+    finally:
+        _EMBED_WRITE_LOCK.release()
+
+
+async def _save_in_embed_pool(request, docs, collection_name, config, *,
+                               metadata=None, overwrite=False, split=True,
+                               add=False, user=None) -> bool:
+    """Run the blocking save_docs_to_vector_db on the DEDICATED embed-wait pool.
+
+    Returns the bool result (or raises), preserving the original semantics, but the
+    blocking embed-wait no longer occupies a shared AnyIO worker thread.
+    """
+    import asyncio as _asyncio
+    loop = _asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _EMBED_EXECUTOR,
+        lambda: _embed_write_slot(
+            lambda: save_docs_to_vector_db(
+                request, docs=docs, collection_name=collection_name, config=config,
+                metadata=metadata, overwrite=overwrite, split=split, add=add, user=user,
+            )
+        ),
+    )
+
+
 class ProcessFileForm(BaseModel):
     file_id: str
     content: str | None = None
@@ -1878,10 +2072,16 @@ async def process_file(
             file_collection_name = f'file-{file.id}'
 
             if collection_name is None:
-                collection_name = file_collection_name
+                # (qdrant fork project 2026-11-29) Standalone uploads get NO
+                # per-file vector collection. The loader still runs so extracted
+                # text lands in SQL (context injection + tools read it); vector
+                # points are written only when the file is attached to a
+                # knowledge collection, into that shared collection itself.
+                collection_name = None
+                collection_names = []
             else:
                 await _validate_collection_access([collection_name], user, access_type='write')
-            collection_names = [collection_name]
+                collection_names = [collection_name]
 
             if form_data.content:
                 # Update the content in the file
@@ -1914,22 +2114,21 @@ async def process_file(
                 # Reuse file-{id} chunks when they exist; otherwise restore file-{id}
                 # from stored file content while adding the file to the knowledge collection.
 
+                # (qdrant fork project 2026-11-29) The file-{id} cache is
+                # retired. Chunk reuse filters the SHARED KB collection by
+                # metadata.file_id (payload index exists); missing chunks are
+                # embedded once from the stored SQL content straight into the
+                # same collection. file-{id} is never queried or minted again.
                 file_result = await ASYNC_VECTOR_DB_CLIENT.query(
-                    collection_name=file_collection_name, filter={'file_id': file.id}
+                    collection_name=collection_name, filter={'metadata.file_id': file.id}
                 )
                 stored_content = (file.data or {}).get('content')
 
                 if has_vector_results(file_result):
-                    # Normal path: reuse the already-processed per-file chunks.
-                    docs = [
-                        Document(
-                            page_content=file_result.documents[0][idx],
-                            metadata=file_result.metadatas[0][idx],
-                        )
-                        for idx, id in enumerate(file_result.ids[0])
-                    ]
+                    # Chunks already in the shared KB collection: nothing to write.
+                    docs = []
+                    collection_names = []
                 elif stored_content is not None:
-                    # Repair path: vector chunks are missing, but SQL still has the file text.
                     docs = [
                         Document(
                             page_content=stored_content,
@@ -1942,7 +2141,6 @@ async def process_file(
                             },
                         )
                     ]
-                    collection_names.append(file_collection_name)
                 else:
                     raise ValueError(ERROR_MESSAGES.EMPTY_CONTENT)
 
@@ -2030,8 +2228,7 @@ async def process_file(
                     # worker thread to avoid deadlocking the event loop.
                     result = True
                     for name in collection_names:
-                        result = await run_in_threadpool(
-                            save_docs_to_vector_db,
+                        result = await _save_in_embed_pool(
                             request,
                             docs=docs,
                             collection_name=name,
@@ -2151,7 +2348,7 @@ async def process_text(
     log.debug('text_content: %s', text_content)
 
     config = await get_retrieval_config()
-    result = await run_in_threadpool(save_docs_to_vector_db, request, docs, collection_name, config, user=user)
+    result = await _save_in_embed_pool(request, docs, collection_name, config, user=user)
     if result:
         await publish_event(
             request,
@@ -2396,8 +2593,7 @@ async def process_web(
                 await _validate_collection_access([collection_name], user, access_type='write')
 
             if not config.BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL:
-                await run_in_threadpool(
-                    save_docs_to_vector_db,
+                await _save_in_embed_pool(
                     request,
                     docs,
                     collection_name,
@@ -2930,8 +3126,7 @@ async def process_web_search(request: Request, form_data: SearchForm, user=Depen
             collection_name = f'web-search-{user.id}-{calculate_sha256_string("-".join(form_data.queries))}'[:63]
 
             try:
-                await run_in_threadpool(
-                    save_docs_to_vector_db,
+                await _save_in_embed_pool(
                     request,
                     docs,
                     collection_name,
@@ -3340,8 +3535,7 @@ async def process_files_batch(
     # Save all documents in one batch
     if all_docs:
         try:
-            await run_in_threadpool(
-                save_docs_to_vector_db,
+            await _save_in_embed_pool(
                 request,
                 all_docs,
                 collection_name,
