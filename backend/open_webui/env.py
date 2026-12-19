@@ -934,8 +934,10 @@ if LICENSE_PUBLIC_KEY:
 # Do not alter, remove, obscure, or replace it except as LICENSE permits:
 # https://docs.openwebui.com/license.
 WEBUI_NAME = os.getenv('WEBUI_NAME', 'Open WebUI')
-if WEBUI_NAME != 'Open WebUI':
-    WEBUI_NAME += ' (Open WebUI)'
+# (Open WebUI) suffix removed 2026-11-26 per bas. Open WebUI License clause 4
+# exception (i): end users <= 50 in any rolling 30-day period (Hauzen: 13
+# accounts). If direct-access users ever exceed 50, restore the suffix or
+# obtain an enterprise licence.
 
 # LICENSE covers this Open WebUI branding surface, including this favicon
 # and any visual, textual, or symbolic identifiers it preserves.
