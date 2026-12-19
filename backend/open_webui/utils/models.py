@@ -197,8 +197,8 @@ async def get_all_models(request, refresh: bool = False, user: UserModel = None)
                                 action_ids.extend(model['info']['meta'].get('actionIds', []))
                                 filter_ids.extend(model['info']['meta'].get('filterIds', []))
 
-                        if 'params' in model['info']:
-                            del model['info']['params']
+                        # params restored: same-id override models must keep
+                    # function_calling/system (Hauzen patch, mirrors upstream)
 
                     model['action_ids'] = action_ids
                     model['filter_ids'] = filter_ids
